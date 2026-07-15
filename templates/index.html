@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lead Generator</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <span class="brand-mark">◆</span>
+        <span class="brand-name">Lead Generator</span>
+      </div>
+      <button id="btn-new-search" class="btn btn-ghost" hidden>New search</button>
+    </header>
+
+    <main>
+      <!-- ===================== FORM VIEW ===================== -->
+      <section id="view-form" class="view">
+        <div class="card form-card">
+          <h1>Find business leads</h1>
+          <p class="muted">Fill in a category and an area, and the scraper will search Google Maps for you.</p>
+
+          <form id="search-form">
+            <div class="field-grid">
+              <label class="field">
+                <span>Category</span>
+                <input type="text" name="category" placeholder="hospital" value="hospital" required>
+              </label>
+              <label class="field">
+                <span>Keyword / specialty <em>(optional)</em></span>
+                <input type="text" name="keyword" placeholder="e.g. gynecologist, orthopedic">
+              </label>
+              <label class="field">
+                <span>Area</span>
+                <input type="text" name="area" placeholder="Nikol" value="Nikol" required>
+              </label>
+              <label class="field">
+                <span>City</span>
+                <input type="text" name="city" placeholder="Ahmedabad" value="Ahmedabad" required>
+              </label>
+              <label class="field">
+                <span>State</span>
+                <input type="text" name="state" placeholder="Gujarat" value="Gujarat">
+              </label>
+              <label class="field">
+                <span>Country</span>
+                <input type="text" name="country" placeholder="India" value="India">
+              </label>
+              <label class="field">
+                <span>Number of leads</span>
+                <input type="number" name="target_count" min="1" max="500" value="50">
+              </label>
+            </div>
+
+            <p id="form-error" class="form-error" hidden></p>
+
+            <button type="submit" class="btn btn-primary btn-block">Generate Leads</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- ===================== LOADING VIEW ===================== -->
+      <section id="view-loading" class="view" hidden>
+        <div class="card loading-card">
+          <div class="spinner" aria-hidden="true"></div>
+          <h2>Scraping Google Maps&hellip;</h2>
+          <p class="muted">This can take a few minutes depending on the area size and lead count. Leave this tab open.</p>
+          <p class="elapsed">Elapsed: <span id="elapsed-time">0s</span></p>
+          <pre id="progress-log" class="progress-log" aria-live="polite"></pre>
+        </div>
+      </section>
+
+      <!-- ===================== ERROR VIEW ===================== -->
+      <section id="view-error" class="view" hidden>
+        <div class="card error-card">
+          <h2>Something went wrong</h2>
+          <p id="error-message" class="error-text"></p>
+          <button id="btn-try-again" class="btn btn-primary">Try again</button>
+        </div>
+      </section>
+
+      <!-- ===================== DASHBOARD VIEW ===================== -->
+      <section id="view-dashboard" class="view" hidden>
+        <div class="stat-row" id="stat-row"></div>
+
+        <div class="dashboard-toolbar">
+          <div class="search-fields">
+            <input type="search" id="search-name" placeholder="Search by business name">
+            <input type="search" id="search-website" placeholder="Search by website">
+            <input type="search" id="search-phone" placeholder="Search by phone number">
+          </div>
+          <div class="control-fields">
+            <select id="filter-class">
+              <option value="all">All leads</option>
+              <option value="hot">🔥 Hot leads</option>
+              <option value="warm">🟠 Warm leads</option>
+              <option value="cold">❄️ Cold leads</option>
+            </select>
+            <select id="sort-by">
+              <option value="lead_score">Sort by lead score</option>
+              <option value="rating">Sort by rating</option>
+              <option value="reviews">Sort by reviews</option>
+            </select>
+            <a id="btn-download" class="btn btn-primary" href="#">Download Excel</a>
+          </div>
+        </div>
+
+        <p id="results-count" class="muted results-count"></p>
+
+        <div id="leads-grid" class="leads-grid"></div>
+        <p id="empty-state" class="muted empty-state" hidden>No leads match your filters.</p>
+      </section>
+    </main>
+  </div>
+
+  <template id="lead-card-template">
+    <article class="lead-card">
+      <header class="lead-card-header">
+        <h3 class="lead-title"></h3>
+        <span class="badge"></span>
+      </header>
+      <div class="lead-score-row">
+        <div class="score-track"><div class="score-fill"></div></div>
+        <span class="score-value"></span>
+      </div>
+      <dl class="lead-meta">
+        <div class="meta-row rating-row">
+          <dt>Rating</dt>
+          <dd class="rating-value"></dd>
+        </div>
+        <div class="meta-row phone-row">
+          <dt>Phone</dt>
+          <dd class="phone-value"></dd>
+        </div>
+        <div class="meta-row website-row">
+          <dt>Website</dt>
+          <dd class="website-value"></dd>
+        </div>
+        <div class="meta-row email-row">
+          <dt>Email</dt>
+          <dd class="email-value"></dd>
+        </div>
+        <div class="meta-row address-row">
+          <dt>Address</dt>
+          <dd class="address-value"></dd>
+        </div>
+      </dl>
+      <div class="lead-socials"></div>
+      <a class="btn btn-ghost btn-block maps-link" target="_blank" rel="noopener">View on Google Maps</a>
+    </article>
+  </template>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

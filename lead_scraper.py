@@ -53,11 +53,14 @@ Install once:
 """
 
 import re
+import json
+import time
 import asyncio
 import zipfile
 from datetime import datetime
 from html import escape
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 import requests
 from math import cos, radians
 from shapely.geometry import shape, Point
@@ -90,6 +93,19 @@ SOCIAL_PLATFORMS = [
 SOCIAL_PAGE_TIMEOUT_MS = 7000
 MAX_CONCURRENT_SOCIAL_TABS = 8
 
+CACHE_DIR = Path(".cache")
+PLACE_DETAIL_CACHE_FILE = CACHE_DIR / "place_details.json"
+WEBSITE_SOCIAL_CACHE_FILE = CACHE_DIR / "website_socials.json"
+QUERY_CACHE_FILE = CACHE_DIR / "query_results.json"
+_PLACE_DETAIL_CACHE = {}
+_WEBSITE_SOCIAL_CACHE = {}
+_QUERY_CACHE = {}
+_cache_loaded = False
+
+QUERY_CACHE_TTL = 60 * 60
+PLACE_DETAIL_CACHE_TTL = 24 * 60 * 60
+WEBSITE_SOCIAL_CACHE_TTL = 7 * 24 * 60 * 60
+
 # If True: refuse to proceed when NEITHER Nominatim NOR Overpass can return a
 # real boundary polygon for the area. Set False to accept an approximate
 # bounding-box as a last resort.
@@ -105,6 +121,84 @@ OVERPASS_SEARCH_RADIUS_M = 6000
 # wide enough to cover a typical Ahmedabad locality without missing real
 # results near the edges (a true polygon would still be more accurate).
 FALLBACK_BOX_PAD_DEG = 0.02
+
+
+def _normalize_cache_key(url):
+    if not url:
+        return ""
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    parsed = urlparse(url.strip().lower())
+    normalized = parsed._replace(query="", fragment="").geturl()
+    return normalized
+
+
+def _normalize_query_key(category, keyword, area, city, state, country, target_count, grid_size=None):
+    parts = [category, keyword, area, city, state, country, str(target_count), str(grid_size or "")]
+    normalized = "|".join(re.sub(r"\s+", " ", str(p or "").strip().lower()) for p in parts)
+    return normalized
+
+
+def _load_cache():
+    global _PLACE_DETAIL_CACHE, _WEBSITE_SOCIAL_CACHE, _QUERY_CACHE, _cache_loaded
+    CACHE_DIR.mkdir(exist_ok=True)
+    if PLACE_DETAIL_CACHE_FILE.exists():
+        try:
+            with PLACE_DETAIL_CACHE_FILE.open("r", encoding="utf-8") as f:
+                _PLACE_DETAIL_CACHE = json.load(f)
+        except Exception:
+            _PLACE_DETAIL_CACHE = {}
+    if WEBSITE_SOCIAL_CACHE_FILE.exists():
+        try:
+            with WEBSITE_SOCIAL_CACHE_FILE.open("r", encoding="utf-8") as f:
+                _WEBSITE_SOCIAL_CACHE = json.load(f)
+        except Exception:
+            _WEBSITE_SOCIAL_CACHE = {}
+    if QUERY_CACHE_FILE.exists():
+        try:
+            with QUERY_CACHE_FILE.open("r", encoding="utf-8") as f:
+                _QUERY_CACHE = json.load(f)
+        except Exception:
+            _QUERY_CACHE = {}
+    _cache_loaded = True
+
+
+def _save_cache():
+    try:
+        CACHE_DIR.mkdir(exist_ok=True)
+        with PLACE_DETAIL_CACHE_FILE.open("w", encoding="utf-8") as f:
+            json.dump(_PLACE_DETAIL_CACHE, f)
+        with WEBSITE_SOCIAL_CACHE_FILE.open("w", encoding="utf-8") as f:
+            json.dump(_WEBSITE_SOCIAL_CACHE, f)
+        with QUERY_CACHE_FILE.open("w", encoding="utf-8") as f:
+            json.dump(_QUERY_CACHE, f)
+    except Exception:
+        pass
+
+
+def _ensure_cache_loaded():
+    global _cache_loaded
+    if not _cache_loaded:
+        _load_cache()
+
+
+def _is_cache_fresh(timestamp, ttl):
+    if not timestamp:
+        return False
+    try:
+        return (time.time() - float(timestamp)) <= ttl
+    except Exception:
+        return False
+
+
+def _cache_entry(value):
+    return {"data": value, "ts": time.time()}
+
+
+def _unpack_cache_entry(entry, ttl):
+    if isinstance(entry, dict) and "data" in entry and "ts" in entry:
+        return entry["data"], _is_cache_fresh(entry.get("ts"), ttl)
+    return entry, True
 
 
 class AreaNotFoundError(Exception):
@@ -507,7 +601,9 @@ def _fetch_overpass_pois(category, keyword, boundary_geom, bbox, centroid_lat, c
 
 
 def _empty_social_links():
-    return {name: "" for name, _domains in SOCIAL_PLATFORMS}
+    result = {name: "" for name, _domains in SOCIAL_PLATFORMS}
+    result["email"] = ""
+    return result
 
 
 def _classify_social_url(href):
@@ -550,14 +646,17 @@ async def _extract_social_links_from_website(page, website_url):
         await asyncio.sleep(0.5)
 
         found_urls = set()
+        found_emails = set()
 
-        # Method 1: JSON-LD "sameAs" arrays
+        # Method 1: JSON-LD "sameAs" arrays and embedded email values
         try:
             ld_scripts = await page.locator('script[type="application/ld+json"]').all_inner_texts()
             for raw in ld_scripts:
                 for match in re.findall(r'"sameAs"\s*:\s*\[([^\]]*)\]', raw):
                     for url_match in re.findall(r'"(https?://[^"]+)"', match):
                         found_urls.add(url_match)
+                for email_match in re.findall(r'"email"\s*:\s*"([^"]+)"', raw):
+                    found_emails.add(email_match)
         except Exception:
             pass
 
@@ -569,6 +668,8 @@ async def _extract_social_links_from_website(page, website_url):
                     href = await a.get_attribute("href", timeout=300)
                     if href:
                         found_urls.add(href)
+                        if href.startswith("mailto:"):
+                            found_emails.add(href[len("mailto:"):].split("?")[0])
                 except Exception:
                     continue
         except Exception:
@@ -587,10 +688,50 @@ async def _extract_social_links_from_website(page, website_url):
         except Exception:
             pass
 
+        # Method 4: follow common contact page links if no email is found yet
+        if not found_emails:
+            contact_paths = ["contact", "contact-us", "contactus", "about", "about-us"]
+            try:
+                anchors = await page.locator("a[href]").all()
+                for a in anchors[:200]:
+                    try:
+                        href = await a.get_attribute("href", timeout=300)
+                        if not href:
+                            continue
+                        href_lower = href.lower()
+                        if any(path in href_lower for path in contact_paths):
+                            contact_url = href
+                            if not contact_url.startswith(("http://", "https://")):
+                                contact_url = urljoin(website_url, contact_url)
+                            await page.goto(contact_url, wait_until="domcontentloaded", timeout=SOCIAL_PAGE_TIMEOUT_MS)
+                            try:
+                                await page.wait_for_load_state("networkidle", timeout=2000)
+                            except Exception:
+                                pass
+                            html_contact = await page.content()
+                            for email_match in re.findall(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', html_contact):
+                                found_emails.add(email_match)
+                            for name, domains in SOCIAL_PLATFORMS:
+                                for domain in domains:
+                                    for m in re.findall(
+                                        r'https?://[^\s"\'<>]*' + re.escape(domain) + r'[^\s"\'<>]*',
+                                        html_contact,
+                                    ):
+                                        found_urls.add(m)
+                            if found_emails and any(_classify_social_url(u) for u in found_urls):
+                                break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
         for href in found_urls:
             platform = _classify_social_url(href)
             if platform and not result[platform]:
                 result[platform] = href
+
+        if found_emails:
+            result["email"] = sorted(found_emails)[0]
     except Exception:
         pass  # website unreachable/slow/blocked — leave all fields blank
 
@@ -605,6 +746,7 @@ async def _extract_social_links_batch(context, leads_with_websites):
     if not leads_with_websites:
         return
 
+    _ensure_cache_loaded()
     queue = asyncio.Queue()
     for place in leads_with_websites:
         queue.put_nowait(place)
@@ -618,8 +760,18 @@ async def _extract_social_links_batch(context, leads_with_websites):
                     place = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                socials = await _extract_social_links_from_website(page, place.get("website"))
-                place.update(socials)
+                website = place.get("website")
+                cache_key = _normalize_cache_key(website)
+                cached_entry = _WEBSITE_SOCIAL_CACHE.get(cache_key)
+                socials, socials_fresh = _unpack_cache_entry(cached_entry, WEBSITE_SOCIAL_CACHE_TTL)
+                if not socials or not socials_fresh:
+                    latest_socials = await _extract_social_links_from_website(page, website)
+                    if latest_socials:
+                        socials = latest_socials
+                        _WEBSITE_SOCIAL_CACHE[cache_key] = _cache_entry(socials)
+                        _save_cache()
+                if socials:
+                    place.update(socials)
                 queue.task_done()
         finally:
             await page.close()
@@ -771,6 +923,13 @@ async def _extract_place_details_from_page(page, url):
             website = await page.locator('a[data-item-id="authority"]').first.get_attribute(
                 "href", timeout=DETAIL_SELECTOR_TIMEOUT_MS
             )
+            if website and website.startswith("/url?"):
+                parsed = urlparse(website)
+                query = parsed.query
+                for part in query.split("&"):
+                    if part.startswith("q="):
+                        website = part[2:]
+                        break
         except Exception:
             pass
 
@@ -803,10 +962,12 @@ async def _extract_place_details_batch(context, urls):
     if not urls:
         return []
 
+    _ensure_cache_loaded()
     queue = asyncio.Queue()
     for url in urls:
         queue.put_nowait(url)
 
+    _ensure_cache_loaded()
     results = []
     result_lock = asyncio.Lock()
 
@@ -819,7 +980,15 @@ async def _extract_place_details_batch(context, urls):
                     url = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
-                place = await _extract_place_details_from_page(page, url)
+                cache_key = _normalize_cache_key(url)
+                cached_entry = _PLACE_DETAIL_CACHE.get(cache_key)
+                place, place_fresh = _unpack_cache_entry(cached_entry, PLACE_DETAIL_CACHE_TTL)
+                if place is None or not place_fresh:
+                    latest_place = await _extract_place_details_from_page(page, url)
+                    if latest_place:
+                        place = latest_place
+                        _PLACE_DETAIL_CACHE[cache_key] = _cache_entry(place)
+                        _save_cache()
                 if place:
                     async with result_lock:
                         results.append(place)
@@ -1003,14 +1172,14 @@ def export_leads_to_excel(leads, category, keyword, area, city, base_dir="export
         key=lambda l: (class_order[_classify_lead(l.get("lead_score"))], l.get("lead_score") or 0),
     )
 
-    headers = ["Title", "Phone", "Website", "Address", "Category", "Rating", "Lead Score",
+    headers = ["Title", "Phone", "Website", "Email", "Address", "Category", "Rating", "Lead Score",
                "Lead Class", "Source",
                "Facebook", "Instagram", "Twitter/X", "LinkedIn", "YouTube", "WhatsApp",
                "Latitude", "Longitude", "Distance From Area Center (km)", "Google Maps URL"]
     rows = [headers]
     for lead in ordered_leads:
         rows.append([
-            lead.get("title"), lead.get("phone"), lead.get("website"),
+            lead.get("title"), lead.get("phone"), lead.get("website"), lead.get("email"),
             lead.get("address"), lead.get("category"), lead.get("rating_text"),
             lead.get("lead_score"),
             _classify_lead(lead.get("lead_score")).capitalize(),
@@ -1081,6 +1250,19 @@ def search_leads(category, keyword, area, city, state, country="India",
     area:     the specific locality/neighbourhood — results are strictly
               filtered to fall inside this area's real boundary polygon
     """
+    _ensure_cache_loaded()
+    query_key = _normalize_query_key(
+        category, keyword, area, city, state, country,
+        target_count, grid_size
+    )
+    cached_entry = _QUERY_CACHE.get(query_key)
+    cached_leads = None
+    if isinstance(cached_entry, dict):
+        cached_leads = cached_entry.get("leads")
+        if _is_cache_fresh(cached_entry.get("ts"), QUERY_CACHE_TTL):
+            print("Using cached results for this exact query.")
+            return cached_leads or []
+
     boundary_geom, centroid_lat, centroid_lng, bbox = geocode_area(area, city, state, country)
 
     if grid_size is None:
@@ -1123,4 +1305,12 @@ def search_leads(category, keyword, area, city, state, country="India",
     if len(ordered) < target_count:
         print(f"\nOnly {len(ordered)} matching '{category}' lead(s) were found inside "
               f"'{area}' after scanning all tiles/search phrases.")
+
+    if ordered:
+        _QUERY_CACHE[query_key] = {"ts": time.time(), "leads": ordered[:target_count]}
+        _save_cache()
+    elif cached_leads:
+        print("Warning: fresh search returned no leads, falling back to previously cached results.")
+        return cached_leads
+
     return ordered[:target_count]

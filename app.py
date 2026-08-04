@@ -107,7 +107,7 @@ def _serialize_lead(lead):
         "address": lead.get("address") or "",
         "category": lead.get("category") or "",
         "rating": _parse_rating_value(lead.get("rating_text")),
-        "reviews": _parse_review_count(lead.get("rating_text")),
+        "reviews": lead.get("review_count") if lead.get("review_count") is not None else _parse_review_count(lead.get("rating_text")),
         "lead_score": score,
         "lead_class": _classify_lead(score),
         "source": lead.get("source") or "",

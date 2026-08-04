@@ -74,10 +74,14 @@ OVERPASS_URLS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.openstreetmap.ru/api/interpreter",
 ]
-MAX_CONCURRENT_DETAIL_TABS = 10
-MAX_URLS_PER_TILE = 120
+MAX_CONCURRENT_DETAIL_TABS = 8
+MAX_TILE_WORKERS = 2
+MAX_URLS_PER_TILE = 90
 DETAIL_PAGE_TIMEOUT_MS = 8000
 DETAIL_SELECTOR_TIMEOUT_MS = 900
+DEFAULT_GRID_TILE_KM = 2.5
+MIN_GRID_SIZE = 3
+MAX_GRID_SIZE = 6
 
 # Domains used to detect social media links on a business's own website.
 # Each entry: (column name in the Excel output, list of domain substrings
@@ -780,6 +784,132 @@ async def _extract_social_links_batch(context, leads_with_websites):
     await asyncio.gather(*(worker() for _ in range(worker_count)))
 
 
+BAD_WEBSITE_DOMAINS = {
+    "google.com",
+    "www.google.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "csi.gstatic.com",
+    "youtube.com",
+    "www.youtube.com",
+}
+
+
+def _is_valid_website_url(url):
+    if not url:
+        return False
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    host = parsed.netloc.lower()
+    if not host or host in BAD_WEBSITE_DOMAINS:
+        return False
+    if host.endswith(".google.com") or host.endswith(".gstatic.com"):
+        return False
+    if parsed.path.startswith("/csi") or parsed.path.startswith("/url"):
+        return False
+    if "/maps" in url or "/search" in url or "/local" in url:
+        return False
+    return True
+
+
+def _normalize_website_url(raw_url):
+    if not raw_url:
+        return ""
+    if raw_url.startswith("/url?"):
+        parsed = urlparse(raw_url)
+        for part in parsed.query.split("&"):
+            if part.startswith("q="):
+                candidate = part[2:]
+                if candidate and _is_valid_website_url(candidate):
+                    return candidate
+            if part.startswith("url="):
+                candidate = part[4:]
+                if candidate and _is_valid_website_url(candidate):
+                    return candidate
+        return ""
+    if raw_url.startswith(("http://", "https://")):
+        if _is_valid_website_url(raw_url):
+            return raw_url
+        return ""
+    return ""
+
+
+def _extract_phone_from_text(text):
+    if not text:
+        return ""
+    match = re.search(r"(\+?\d[\d\-\s().]{7,}\d)", text)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def _extract_website_from_text(text):
+    if not text:
+        return ""
+    for match in re.findall(r"https?://[^\s\"'<>]+", text):
+        candidate = match.rstrip(".,;")
+        if _is_valid_website_url(candidate):
+            return candidate
+    return ""
+
+
+def _parse_review_attributes(text):
+    rating = None
+    review_count = None
+    if not text:
+        return rating, review_count
+
+    rating_match = re.search(r"\b([0-5](?:\.\d)?)\b(?:\s*(?:stars|star|ratings|rating))?", text, re.I)
+    if rating_match:
+        rating = rating_match.group(1)
+
+    count_match = re.search(r"([\d,]+)\s*(?:review|rating)s?", text, re.I)
+    if count_match:
+        review_count = int(count_match.group(1).replace(",", ""))
+
+    return rating, review_count
+
+
+def _parse_json_ld_aggregate_rating(raw_json_ld):
+    try:
+        data = json.loads(raw_json_ld)
+    except Exception:
+        return None, None
+
+    if isinstance(data, list):
+        for item in data:
+            rating, count = _parse_json_ld_aggregate_rating(json.dumps(item))
+            if rating or count:
+                return rating, count
+        return None, None
+
+    if not isinstance(data, dict):
+        return None, None
+
+    aggregate = data.get("aggregateRating") or data.get("aggregate_rating")
+    if isinstance(aggregate, dict):
+        rating = None
+        review_count = None
+        if "ratingValue" in aggregate:
+            try:
+                rating = str(float(aggregate["ratingValue"]))
+            except Exception:
+                rating = None
+        if "reviewCount" in aggregate:
+            try:
+                review_count = int(str(aggregate["reviewCount"]).replace(",", ""))
+            except Exception:
+                review_count = None
+        return rating, review_count
+
+    if "@type" in data and data.get("@type") == "Restaurant":
+        return _parse_json_ld_aggregate_rating(json.dumps(data.get("aggregateRating", {})))
+
+    return None, None
+
+
 def _parse_rating_value(rating_text):
     """
     Google's rating text usually looks like "4.3(238)" or "4.3 stars 238 Reviews"
@@ -871,9 +1001,9 @@ async def _scroll_and_collect_urls(page, search_term, lat, lng, zoom=15, max_url
     stagnant_rounds = 0
     scroll_rounds = 0
 
-    while stagnant_rounds < 6 and previous_count < max_urls and scroll_rounds < 40:
+    while stagnant_rounds < 4 and previous_count < max_urls and scroll_rounds < 20:
         await feed.evaluate('node => node.scrollTo(0, node.scrollHeight)')
-        await asyncio.sleep(1.1)
+        await asyncio.sleep(0.9)
         current_count = await page.locator('a[href*="/maps/place/"]').count()
         feed_text = ""
         try:
@@ -901,37 +1031,104 @@ async def _scroll_and_collect_urls(page, search_term, lat, lng, zoom=15, max_url
 async def _extract_place_details_from_page(page, url):
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=DETAIL_PAGE_TIMEOUT_MS)
-        await page.wait_for_selector("h1", timeout=2500)
+        await page.wait_for_selector("h1, [role='heading']", timeout=2500)
 
-        async def get_text(selector):
-            try:
-                value = await page.locator(selector).first.inner_text(timeout=DETAIL_SELECTOR_TIMEOUT_MS)
-                return _clean_text(value)
-            except Exception:
-                return ""
+        async def get_text(selectors):
+            for selector in selectors:
+                try:
+                    value = await page.locator(selector).first.inner_text(timeout=DETAIL_SELECTOR_TIMEOUT_MS)
+                    if value := _clean_text(value):
+                        return value
+                except Exception:
+                    pass
+            return ""
 
-        title = await get_text("h1")
-        address, phone, category_text, rating_text = await asyncio.gather(
-            get_text('button[data-item-id="address"]'),
-            get_text('button[data-item-id*="phone:"]'),
-            get_text('button[jsaction="pane.rating.category"]'),
-            get_text("div.F7nice"),
-        )
+        title = await get_text(["h1", "h1 span", "[role='heading']"])
+        address = await get_text([
+            'button[data-item-id="address"]',
+            'button[jsaction*="address"]',
+            "button:has-text('Address')",
+            "div[data-item-id='address']",
+            "div[aria-label*='Address']",
+        ])
+        phone = await get_text([
+            'button[data-item-id*="phone:"]',
+            'button[jsaction*="phone"]',
+            "a[href^='tel:']",
+            "button:has-text('Call')",
+            "a[aria-label*='phone']",
+        ])
+        category_text = await get_text([
+            'button[jsaction="pane.rating.category"]',
+            'button[aria-label*="Category"]',
+            'div[aria-label*="Category"]',
+            "button:has-text('Category')",
+            "span:has-text('Category')",
+        ])
+        rating_text = await get_text([
+            "div.F7nice",
+            "span[aria-label*='stars']",
+            "div[aria-label*='stars']",
+            "span[aria-label*=' rating']",
+            "button[aria-label*='star rating']",
+            "button:has-text('review')",
+            "span:has-text('review')",
+            "div:has-text('review')",
+        ])
 
         website = ""
+        for selector in [
+            'a[data-item-id="authority"]',
+            "a:has-text('Website')",
+            "a[href*='http']",
+        ]:
+            try:
+                href = await page.locator(selector).first.get_attribute("href", timeout=DETAIL_SELECTOR_TIMEOUT_MS)
+                website = _normalize_website_url(href)
+                if website:
+                    break
+            except Exception:
+                pass
+        if website and not _is_valid_website_url(website):
+            website = ""
+
+        page_text = ""
+        json_ld_rating = None
+        json_ld_review_count = None
         try:
-            website = await page.locator('a[data-item-id="authority"]').first.get_attribute(
-                "href", timeout=DETAIL_SELECTOR_TIMEOUT_MS
-            )
-            if website and website.startswith("/url?"):
-                parsed = urlparse(website)
-                query = parsed.query
-                for part in query.split("&"):
-                    if part.startswith("q="):
-                        website = part[2:]
+            page_text = await page.text_content("body") or ""
+            ld_nodes = await page.locator('script[type="application/ld+json"]').all_inner_texts()
+            for raw_ld in ld_nodes:
+                parsed_rating, parsed_review_count = _parse_json_ld_aggregate_rating(raw_ld)
+                if parsed_rating or parsed_review_count is not None:
+                    json_ld_rating = parsed_rating or json_ld_rating
+                    json_ld_review_count = parsed_review_count if parsed_review_count is not None else json_ld_review_count
+                    if json_ld_rating and json_ld_review_count is not None:
                         break
         except Exception:
-            pass
+            page_text = page_text or ""
+
+        if not phone:
+            phone = _extract_phone_from_text(page_text)
+        if not website:
+            website = _extract_website_from_text(page_text)
+
+        parsed_rating, parsed_review_count = _parse_review_attributes((rating_text or "") + "\n" + page_text)
+        if not rating_text and parsed_rating:
+            rating_text = parsed_rating
+        if parsed_review_count is not None:
+            review_count = parsed_review_count
+
+        if json_ld_rating and not rating_text:
+            rating_text = json_ld_rating
+        if json_ld_review_count is not None:
+            review_count = json_ld_review_count
+
+        if not rating_text:
+            rating_text = ""
+
+        if review_count is None and rating_text:
+            _, review_count = _parse_review_attributes(rating_text)
 
         lat, lng = None, None
         coords = re.search(r"!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)", url)
@@ -948,6 +1145,7 @@ async def _extract_place_details_from_page(page, url):
             "website": website or "",
             "category": category_text,
             "rating_text": rating_text,
+            "review_count": review_count,
             "lat": lat,
             "lng": lng,
             "url": url,
@@ -1030,74 +1228,95 @@ async def _search_tiles_async(search_terms, tiles, boundary_geom,
         term_stages = _search_term_stages(search_terms)
         for stage_idx, stage_terms in enumerate(term_stages, start=1):
             print(f"  Search pass {stage_idx}/{len(term_stages)} using: {stage_terms}")
-            for idx, (tlat, tlng) in enumerate(tiles, start=1):
-                if len(seen) >= target_count:
-                    break
 
-                print(f"  Tile {idx}/{len(tiles)} @ ({tlat:.5f}, {tlng:.5f})...")
-                feed_page = await context.new_page()
-                await feed_page.route("**/*", _block_heavy_resources)
-                all_urls = set()
-                remaining_needed = max(target_count - len(seen), 1)
-                url_cap = min(MAX_URLS_PER_TILE, max(remaining_needed * 3, 15))
-                for term in stage_terms:
+            tile_queue = asyncio.Queue()
+            for idx, tile in enumerate(tiles, start=1):
+                tile_queue.put_nowait((idx, tile))
+
+            seen_lock = asyncio.Lock()
+
+            async def tile_worker():
+                nonlocal total_urls_found, detail_pages_opened, rejected_outside_area, rejected_wrong_category
+                while True:
+                    if len(seen) >= target_count:
+                        return
                     try:
-                        urls = await _scroll_and_collect_urls(
-                            feed_page, term, tlat, tlng, max_urls=url_cap
-                        )
-                        all_urls.update(urls)
-                    except Exception as e:
-                        print(f"    Search '{term}' failed on this tile: {e}")
-                await feed_page.close()
-                total_urls_found += len(all_urls)
+                        idx, (tlat, tlng) = tile_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
 
-                new_urls = []
-                for url in all_urls:
-                    url_key = _canonical_place_key_from_url(url)
-                    if url_key and url_key not in seen_url_keys and url_key not in seen:
-                        seen_url_keys.add(url_key)
-                        new_urls.append(url)
+                    print(f"  Tile {idx}/{len(tiles)} @ ({tlat:.5f}, {tlng:.5f})...")
+                    feed_page = await context.new_page()
+                    await feed_page.route("**/*", _block_heavy_resources)
+                    all_urls = set()
+                    remaining_needed = max(target_count - len(seen), 1)
+                    url_cap = min(MAX_URLS_PER_TILE, max(remaining_needed * 2, 12))
+                    for term in stage_terms:
+                        if len(seen) >= target_count:
+                            break
+                        try:
+                            urls = await _scroll_and_collect_urls(
+                                feed_page, term, tlat, tlng, max_urls=url_cap
+                            )
+                            all_urls.update(urls)
+                        except Exception as e:
+                            print(f"    Search '{term}' failed on this tile: {e}")
+                    await feed_page.close()
+                    total_urls_found += len(all_urls)
 
-                new_urls = new_urls[:url_cap]
-                if new_urls:
-                    details = await _extract_place_details_batch(context, new_urls)
-                    detail_pages_opened += len(new_urls)
-                    newly_kept = []
-                    for place in details:
-                        if not place or place["lat"] is None or place["lng"] is None:
-                            continue
+                    new_urls = []
+                    async with seen_lock:
+                        for url in all_urls:
+                            url_key = _canonical_place_key_from_url(url)
+                            if url_key and url_key not in seen_url_keys and url_key not in seen:
+                                seen_url_keys.add(url_key)
+                                new_urls.append(url)
 
-                        if boundary_geom is not None:
-                            if not boundary_geom.covers(Point(place["lng"], place["lat"])):
-                                rejected_outside_area += 1
+                    new_urls = new_urls[:url_cap]
+                    if new_urls:
+                        details = await _extract_place_details_batch(context, new_urls)
+                        detail_pages_opened += len(new_urls)
+                        newly_kept = []
+                        for place in details:
+                            if not place or place["lat"] is None or place["lng"] is None:
                                 continue
 
-                        if not _looks_like_requested_business(place, category, keyword):
-                            rejected_wrong_category += 1
-                            continue
+                            if boundary_geom is not None:
+                                if not boundary_geom.covers(Point(place["lng"], place["lat"])):
+                                    rejected_outside_area += 1
+                                    continue
 
-                        place["_distance_from_centroid_km"] = _haversine(
-                            centroid_lat, centroid_lng, place["lat"], place["lng"]
-                        )
-                        place.update(_empty_social_links())
-                        seen[place["placeId"]] = place
-                        newly_kept.append(place)
+                            if not _looks_like_requested_business(place, category, keyword):
+                                rejected_wrong_category += 1
+                                continue
 
-                    leads_with_websites = [p for p in newly_kept if p.get("website")]
-                    if leads_with_websites:
-                        await _extract_social_links_batch(context, leads_with_websites)
+                            place["_distance_from_centroid_km"] = _haversine(
+                                centroid_lat, centroid_lng, place["lat"], place["lng"]
+                            )
+                            place.update(_empty_social_links())
+                            async with seen_lock:
+                                if place["placeId"] not in seen:
+                                    seen[place["placeId"]] = place
+                                    newly_kept.append(place)
 
-                    for place in newly_kept:
-                        place["lead_score"] = _compute_lead_score(place)
+                        leads_with_websites = [p for p in newly_kept if p.get("website")]
+                        if leads_with_websites:
+                            await _extract_social_links_batch(context, leads_with_websites)
 
-                print(f"    Kept {len(seen)}/{target_count} leads so far "
-                      f"(URLs found so far: {total_urls_found}, "
-                      f"opened {detail_pages_opened} details, "
-                      f"rejected {rejected_outside_area} outside area, "
-                      f"{rejected_wrong_category} wrong category).")
+                        for place in newly_kept:
+                            place["lead_score"] = _compute_lead_score(place)
 
-                if len(seen) >= target_count:
-                    break
+                    print(f"    Kept {len(seen)}/{target_count} leads so far "
+                          f"(URLs found so far: {total_urls_found}, "
+                          f"opened {detail_pages_opened} details, "
+                          f"rejected {rejected_outside_area} outside area, "
+                          f"{rejected_wrong_category} wrong category).")
+
+                    if len(seen) >= target_count:
+                        return
+
+            worker_count = min(MAX_TILE_WORKERS, len(tiles))
+            await asyncio.gather(*(tile_worker() for _ in range(worker_count)))
 
             if len(seen) >= target_count:
                 print("  Target reached; skipping slower extra search phrases.")
@@ -1172,7 +1391,7 @@ def export_leads_to_excel(leads, category, keyword, area, city, base_dir="export
         key=lambda l: (class_order[_classify_lead(l.get("lead_score"))], l.get("lead_score") or 0),
     )
 
-    headers = ["Title", "Phone", "Website", "Email", "Address", "Category", "Rating", "Lead Score",
+    headers = ["Title", "Phone", "Website", "Email", "Address", "Category", "Rating", "Reviews", "Lead Score",
                "Lead Class", "Source",
                "Facebook", "Instagram", "Twitter/X", "LinkedIn", "YouTube", "WhatsApp",
                "Latitude", "Longitude", "Distance From Area Center (km)", "Google Maps URL"]
@@ -1181,7 +1400,7 @@ def export_leads_to_excel(leads, category, keyword, area, city, base_dir="export
         rows.append([
             lead.get("title"), lead.get("phone"), lead.get("website"), lead.get("email"),
             lead.get("address"), lead.get("category"), lead.get("rating_text"),
-            lead.get("lead_score"),
+            lead.get("review_count"), lead.get("lead_score"),
             _classify_lead(lead.get("lead_score")).capitalize(),
             lead.get("source") or "Google Maps",
             lead.get("facebook"), lead.get("instagram"), lead.get("twitter_x"),
@@ -1271,7 +1490,8 @@ def search_leads(category, keyword, area, city, state, country="India",
             (max_lat - min_lat) * 111.0,
             (max_lng - min_lng) * 111.0 * cos(radians(centroid_lat)),
         )
-        grid_size = max(5, min(10, round(span_km / 1.0)))
+        max_grid_size = MAX_GRID_SIZE if target_count > 25 else min(MAX_GRID_SIZE, 4)
+        grid_size = max(MIN_GRID_SIZE, min(max_grid_size, round(span_km / DEFAULT_GRID_TILE_KM)))
 
     tiles = build_grid(bbox, grid_size)
     search_terms = _build_search_terms(category, keyword)

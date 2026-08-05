@@ -58,7 +58,7 @@ import time
 import asyncio
 import zipfile
 from datetime import datetime
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 import requests
@@ -74,11 +74,11 @@ OVERPASS_URLS = [
     "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.openstreetmap.ru/api/interpreter",
 ]
-MAX_CONCURRENT_DETAIL_TABS = 8
+MAX_CONCURRENT_DETAIL_TABS = 6
 MAX_TILE_WORKERS = 2
 MAX_URLS_PER_TILE = 90
-DETAIL_PAGE_TIMEOUT_MS = 8000
-DETAIL_SELECTOR_TIMEOUT_MS = 900
+DETAIL_PAGE_TIMEOUT_MS = 15000
+DETAIL_SELECTOR_TIMEOUT_MS = 2500
 DEFAULT_GRID_TILE_KM = 2.5
 MIN_GRID_SIZE = 3
 MAX_GRID_SIZE = 6
@@ -94,8 +94,19 @@ SOCIAL_PLATFORMS = [
     ("youtube", ["youtube.com", "youtu.be"]),
     ("whatsapp", ["wa.me", "api.whatsapp.com", "whatsapp.com/send"]),
 ]
-SOCIAL_PAGE_TIMEOUT_MS = 7000
-MAX_CONCURRENT_SOCIAL_TABS = 8
+SOCIAL_PAGE_TIMEOUT_MS = 12000
+MAX_CONCURRENT_SOCIAL_TABS = 6
+
+# Email domains that show up in a page's HTML/JS but are never the
+# business's own contact address (analytics/CDN/placeholder services,
+# plus common template placeholder addresses) — filtered out so they
+# don't get picked as "the" email over a real one, or at all if it's
+# the only match found.
+EMAIL_DOMAIN_BLOCKLIST = {
+    "example.com", "sentry.io", "wixpress.com", "godaddy.com",
+    "cloudflare.com", "schema.org", "w3.org", "google.com",
+    "googleapis.com", "gstatic.com", "yourdomain.com",
+}
 
 CACHE_DIR = Path(".cache")
 PLACE_DETAIL_CACHE_FILE = CACHE_DIR / "place_details.json"
@@ -618,6 +629,33 @@ def _classify_social_url(href):
     return None
 
 
+# Path fragments that mean a matched URL is a tracking pixel, share
+# button, or embed widget rather than a link to the business's own
+# profile — e.g. Meta Pixel's "facebook.com/tr?id=..." analytics beacon,
+# which a raw-HTML regex scan for "facebook.com" would otherwise happily
+# report back as if it were the business's Facebook page.
+_SOCIAL_URL_JUNK_PATH_MARKERS = (
+    "/tr?", "/tr/", "/plugins/", "/sharer", "/dialog/", "/badge",
+    "/embed", "widget.js", "sdk.js",
+)
+
+
+def _clean_scraped_social_url(url):
+    """
+    Regex scans of raw HTML/JS occasionally grab a URL with trailing
+    escape-artifact characters still attached (e.g. a JS string literal's
+    closing backslash-quote), and sometimes grab tracker/widget endpoints
+    that merely mention a social domain rather than link to the actual
+    business profile. Returns "" to discard the match entirely, otherwise
+    the trimmed URL.
+    """
+    cleaned = unescape(url).rstrip("\\\"').,;")
+    lowered = cleaned.lower()
+    if any(marker in lowered for marker in _SOCIAL_URL_JUNK_PATH_MARKERS):
+        return ""
+    return cleaned
+
+
 async def _extract_social_links_from_website(page, website_url):
     """
     Visits a business's own website and scans it for known social media
@@ -634,7 +672,7 @@ async def _extract_social_links_from_website(page, website_url):
     """
     result = _empty_social_links()
     if not website_url:
-        return result
+        return result, False
 
     if not website_url.startswith(("http://", "https://")):
         website_url = "https://" + website_url
@@ -644,10 +682,17 @@ async def _extract_social_links_from_website(page, website_url):
         # Give JS-rendered sites (React/Wix/Squarespace, etc.) a moment to
         # finish injecting header/footer content before we scan it.
         try:
-            await page.wait_for_load_state("networkidle", timeout=3000)
+            await page.wait_for_load_state("networkidle", timeout=4000)
         except Exception:
             pass
-        await asyncio.sleep(0.5)
+        # Social icons/emails often live in the footer, which many page
+        # builders (Wix/Squarespace/WordPress theme builders) only render
+        # once it scrolls into view. Scroll to the bottom to force it in.
+        try:
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        except Exception:
+            pass
+        await asyncio.sleep(0.8)
 
         found_urls = set()
         found_emails = set()
@@ -679,7 +724,8 @@ async def _extract_social_links_from_website(page, website_url):
         except Exception:
             pass
 
-        # Method 3: raw HTML regex scan (catches JS/data-attribute links)
+        # Method 3: raw HTML regex scan (catches JS/data-attribute links,
+        # and protocol-relative "//domain.com/..." links some themes emit)
         try:
             html = await page.content()
             for name, domains in SOCIAL_PLATFORMS:
@@ -689,6 +735,18 @@ async def _extract_social_links_from_website(page, website_url):
                         html,
                     ):
                         found_urls.add(m)
+                    for m in re.findall(
+                        r'(?<!:)//[^\s"\'<>]*' + re.escape(domain) + r'[^\s"\'<>]*',
+                        html,
+                    ):
+                        found_urls.add("https:" + m)
+
+            # Plain-text emails printed directly on the page (very common
+            # on small-business sites that skip mailto: links entirely).
+            for email_match in re.findall(
+                r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', html
+            ):
+                found_emails.add(email_match)
         except Exception:
             pass
 
@@ -729,17 +787,28 @@ async def _extract_social_links_from_website(page, website_url):
             except Exception:
                 pass
 
-        for href in found_urls:
+        for raw_href in found_urls:
+            href = _clean_scraped_social_url(raw_href)
+            if not href:
+                continue
             platform = _classify_social_url(href)
             if platform and not result[platform]:
                 result[platform] = href
 
-        if found_emails:
-            result["email"] = sorted(found_emails)[0]
+        clean_emails = sorted(
+            e for e in found_emails
+            if e.split("@")[-1].lower() not in EMAIL_DOMAIN_BLOCKLIST
+        )
+        if clean_emails:
+            result["email"] = clean_emails[0]
     except Exception:
-        pass  # website unreachable/slow/blocked — leave all fields blank
+        # Website unreachable/slow/blocked this attempt — leave fields
+        # blank AND tell the caller this wasn't a confirmed "no socials"
+        # result, so it isn't cached as if it were (the site may just be
+        # having a temporary DNS/hosting hiccup and work fine on retry).
+        return result, False
 
-    return result
+    return result, True
 
 
 async def _extract_social_links_batch(context, leads_with_websites):
@@ -769,11 +838,12 @@ async def _extract_social_links_batch(context, leads_with_websites):
                 cached_entry = _WEBSITE_SOCIAL_CACHE.get(cache_key)
                 socials, socials_fresh = _unpack_cache_entry(cached_entry, WEBSITE_SOCIAL_CACHE_TTL)
                 if not socials or not socials_fresh:
-                    latest_socials = await _extract_social_links_from_website(page, website)
+                    latest_socials, confirmed = await _extract_social_links_from_website(page, website)
                     if latest_socials:
                         socials = latest_socials
-                        _WEBSITE_SOCIAL_CACHE[cache_key] = _cache_entry(socials)
-                        _save_cache()
+                        if confirmed:
+                            _WEBSITE_SOCIAL_CACHE[cache_key] = _cache_entry(socials)
+                            _save_cache()
                 if socials:
                     place.update(socials)
                 queue.task_done()
@@ -1028,10 +1098,10 @@ async def _scroll_and_collect_urls(page, search_term, lat, lng, zoom=15, max_url
     return list(urls)[:max_urls]
 
 
-async def _extract_place_details_from_page(page, url):
+async def _extract_place_details_from_page(page, url, attempt=1, max_attempts=2):
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=DETAIL_PAGE_TIMEOUT_MS)
-        await page.wait_for_selector("h1, [role='heading']", timeout=2500)
+        await page.wait_for_selector("h1, [role='heading']", timeout=DETAIL_SELECTOR_TIMEOUT_MS * 2)
 
         async def get_text(selectors):
             for selector in selectors:
@@ -1095,6 +1165,7 @@ async def _extract_place_details_from_page(page, url):
         page_text = ""
         json_ld_rating = None
         json_ld_review_count = None
+        review_count = None
         try:
             page_text = await page.text_content("body") or ""
             ld_nodes = await page.locator('script[type="application/ld+json"]').all_inner_texts()
@@ -1138,6 +1209,14 @@ async def _extract_place_details_from_page(page, url):
         place_id_match = re.search(r"!1s([^!]+)", url)
         place_id = place_id_match.group(1) if place_id_match else url
 
+        # An empty title means the detail pane never actually finished
+        # rendering (page loaded but Google's async data fetch hadn't
+        # populated it yet) — not a real "no data" business. Retry with a
+        # fresh page load rather than returning a hollow/blank record.
+        if not title and attempt < max_attempts:
+            await asyncio.sleep(0.8)
+            return await _extract_place_details_from_page(page, url, attempt=attempt + 1, max_attempts=max_attempts)
+
         return {
             "title": title,
             "address": address,
@@ -1153,6 +1232,9 @@ async def _extract_place_details_from_page(page, url):
             "source": "Google Maps",
         }
     except Exception:
+        if attempt < max_attempts:
+            await asyncio.sleep(0.8)
+            return await _extract_place_details_from_page(page, url, attempt=attempt + 1, max_attempts=max_attempts)
         return None
 
 

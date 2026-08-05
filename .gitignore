@@ -5,5 +5,11 @@ __pycache__/
 exports/
 exports_test/
 
+# Scraped-data cache — regenerated locally, contains scraped business
+# data that shouldn't be versioned (and grows/goes stale over time).
+.cache/
+
 .vscode/
 .idea/
+
+.env
